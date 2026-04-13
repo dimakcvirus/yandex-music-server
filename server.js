@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import blessed from "blessed";
 import dotenv from "dotenv";
 import { createHash } from "crypto";
 import { createRequire } from "module";
@@ -7,148 +8,281 @@ import prompts from "prompts";
 
 dotenv.config();
 
-// --- node-mpv ---
+// --- mpv ---
 const require = createRequire(import.meta.url);
 const MPV = require("node-mpv");
 
-const mpv = new MPV({ audio_only: true, loop: false });
+const mpv = new MPV({
+  audio_only: true,
+  loop: false,
+});
+
+let isMPVStarted = false;
+let progressInterval = null;
+let currentResults = [];
 let currentTrackInfo = null;
 
-// --- Настройки API ---
+// --- API ---
 const BASE = "https://api.music.yandex.net";
 const TOKEN = process.env.YM_TOKEN;
 
-// --- Вспомогательные функции ---
+// --- utils ---
 function formatTime(seconds) {
   if (!seconds || isNaN(seconds)) return "00:00";
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+// --- mpv start ---
 async function ensureMPVStarted() {
+  if (isMPVStarted) return;
+
   try {
     await mpv.start();
-  } catch (err) {
-    console.error("❌ Ошибка запуска MPV:", err.message);
+    isMPVStarted = true;
+  } catch (e) {}
+}
+
+// --- play track ---
+async function playTrack(track) {
+  if (!track) return;
+
+  currentTrackInfo = track;
+
+  if (progressInterval) clearInterval(progressInterval);
+
+  progressInterval = setInterval(updateProgress, 500);
+
+  try {
+    const downloadRes = await axios.get(
+      `https://api.music.yandex.net/tracks/${track.id}/download-info`,
+      { headers: { Authorization: `OAuth ${TOKEN}` } }
+    );
+
+    const infos = downloadRes.data.result;
+    if (!infos?.length) return;
+
+    const best =
+      infos.find(i => i.bitrateInKbps === 320) ||
+      infos.find(i => i.bitrateInKbps === 192);
+
+    const xml = (
+      await axios.get(best.downloadInfoUrl, { responseType: "text" })
+    ).data;
+
+    const host = xml.match(/<host>(.*?)<\/host>/)[1];
+    const path = xml.match(/<path>(.*?)<\/path>/)[1];
+    const ts = xml.match(/<ts>(.*?)<\/ts>/)[1];
+    const s = xml.match(/<s>(.*?)<\/s>/)[1];
+
+    const secret = "XGRlBW9FXlekgbPrRHuSiA";
+    const hash = createHash("md5")
+      .update(secret + path.slice(1) + s)
+      .digest("hex");
+
+    const url = `https://${host}/get-mp3/${hash}/${ts}${path}`;
+
+    await ensureMPVStarted();
+    await mpv.stop();
+    await mpv.load(url);
+
+    log.add(`▶️ ${track.title}`);
+    screen.render();
+  } catch (e) {
+    log.add(`❌ play error: ${e.message}`);
   }
 }
 
-// --- Воспроизведение трека по ID ---
-async function playTrack(track) {
-  currentTrackInfo = {
-    id: track.id,
-    title: track.title,
-    artists: track.artists.map(a => a.name),
-  };
-
-  console.log(`📌 Сейчас играет: ${currentTrackInfo.title} — ${currentTrackInfo.artists.join(", ")}`);
-
-  // Получаем ссылку на mp3
-  const downloadRes = await axios.get(
-    `https://api.music.yandex.net/tracks/${track.id}/download-info`,
-    { headers: { Authorization: `OAuth ${TOKEN}` } }
-  );
-
-  const downloadInfos = downloadRes.data.result;
-  if (!downloadInfos || !downloadInfos.length) return;
-
-  const bestQuality =
-    downloadInfos.find(i => i.bitrateInKbps === 320) ||
-    downloadInfos.find(i => i.bitrateInKbps === 192);
-
-  const xml = (await axios.get(bestQuality.downloadInfoUrl, { responseType: "text" })).data;
-
-  const host = xml.match(/<host>(.*?)<\/host>/)[1];
-  const path = xml.match(/<path>(.*?)<\/path>/)[1];
-  const ts = xml.match(/<ts>(.*?)<\/ts>/)[1];
-  const s = xml.match(/<s>(.*?)<\/s>/)[1];
-  const secret = "XGRlBW9FXlekgbPrRHuSiA";
-  const hash = createHash("md5").update(secret + path.slice(1) + s).digest("hex");
-
-  const trackUrl = `https://${host}/get-mp3/${hash}/${ts}${path}`;
-
-  await ensureMPVStarted();
-  try { await mpv.stop(); } catch {}
-  await mpv.load(trackUrl);
-}
-
-// --- Поиск треков ---
+// --- search ---
 async function searchTracks(query) {
   const res = await axios.get(`${BASE}/search`, {
     headers: { Authorization: `OAuth ${TOKEN}` },
     params: { text: query, type: "track", limit: 10, page: 0 },
   });
 
-  const tracks = res.data.result.tracks?.results || [];
-  return tracks;
+  return res.data.result.tracks?.results || [];
 }
 
-// --- Главное меню ---
-async function mainMenu() {
-  while (true) {
-    const action = await prompts({
-      type: 'select',
-      name: 'value',
-      message: 'Выберите действие:',
-      choices: [
-        { title: '🔍 Поиск трека', value: 'search' },
-        { title: '⏸️ Пауза', value: 'pause' },
-        { title: '▶️ Воспроизведение', value: 'resume' },
-        { title: '🛑 Стоп', value: 'stop' },
-        { title: '⏱️ Текущее время трека', value: 'time' },
-        { title: '❌ Выход', value: 'exit' },
-      ],
-    });
+// --- UI ---
+const screen = blessed.screen({
+  smartCSR: true,
+  title: "Yandex Music Player",
+});
 
-    switch (action.value) {
-      case 'search':
-        const query = (await prompts({ type: 'text', name: 'value', message: 'Введите поисковый запрос:' })).value;
-        const tracks = await searchTracks(query);
-        if (tracks.length === 0) {
-          console.log("❌ Треки не найдены");
-          break;
-        }
-        const trackChoice = await prompts({
-          type: 'select',
-          name: 'value',
-          message: 'Выберите трек для воспроизведения:',
-          choices: tracks.map(t => ({
-            title: `${t.title} — ${t.artists.map(a => a.name).join(', ')}`,
-            value: t,
-          })),
-        });
-        await playTrack(trackChoice.value);
-        break;
+// wrapper
+const controlWrapper = blessed.box({
+  parent: screen,
+  top: 0,
+  left: 0,
+  width: "50%",
+  height: "100%",
+  border: "line",
+  label: "Player",
+});
 
-      case 'pause':
+// controls
+const control = blessed.listbar({
+  parent: controlWrapper,
+  top: 0,
+  width: "100%",
+  height: 3,
+  commands: {
+    Поиск: {
+      callback: () => {
+        input.show();
+        input.focus();
+      },
+    },
+    Пауза: {
+      callback: async () => {
         await mpv.pause();
-        console.log("⏸️ Пауза");
-        break;
-
-      case 'resume':
+        log.add("⏸️ pause");
+        screen.render();
+      },
+    },
+    Старт: {
+      callback: async () => {
         await mpv.resume();
-        console.log("▶️ Воспроизведение");
-        break;
-
-      case 'stop':
+        log.add("▶️ resume");
+        screen.render();
+      },
+    },
+    Стоп: {
+      callback: async () => {
         await mpv.stop();
-        console.log("🛑 Стоп");
-        currentTrackInfo = null;
-        break;
 
-      case 'time':
-        const pos = await mpv.getProperty('time-pos');
-        const dur = await mpv.getProperty('duration');
-        console.log(`⏱️ ${formatTime(pos)} / ${formatTime(dur)}`);
-        break;
+        if (progressInterval) {
+          clearInterval(progressInterval);
+          progressInterval = null;
+        }
 
-      case 'exit':
-        process.exit(0);
-    }
-  }
+        log.add("🛑 stop");
+        screen.render();
+      },
+    },
+  },
+  keys: true,
+  mouse: true,
+  border: "line",
+  style: { selected: { bg: "blue" } },
+});
+
+// log
+const log = blessed.log({
+  parent: screen,
+  top: 3,
+  left: "50%",
+  width: "50%",
+  height: "50%",
+  border: "line",
+  label: "Logs",
+});
+
+// input
+const input = blessed.textbox({
+  parent: screen,
+  top: 20,
+  left: "50%",
+  width: "50%",
+  height: 3,
+  hidden: true,
+  inputOnFocus: true,
+  border: "line",
+});
+
+// list
+const searchTrack = blessed.list({
+  parent: screen,
+  top: 23,
+  left: "50%",
+  width: "50%",
+  height: "50%",
+  keys: true,
+  mouse: true,
+  border: "line",
+  hidden: true,
+});
+
+// progress
+const progress = blessed.progressbar({
+  parent: controlWrapper,
+  bottom: 3,
+  height: 3,
+  width: "100%",
+  border: "line",
+  label: "Progress",
+  filled: 0,
+});
+
+// time
+const timeBox = blessed.box({
+  parent: controlWrapper,
+  bottom: 0,
+  height: 3,
+  width: "100%",
+  border: "line",
+  label: "Time",
+  content: "00:00 / 00:00",
+});
+
+// --- progress update ---
+async function updateProgress() {
+  try {
+    const pos = await mpv.getProperty("time-pos");
+    const dur = await mpv.getProperty("duration");
+
+    if (!dur) return;
+
+    progress.setProgress((pos / dur) * 100);
+    timeBox.setContent(`${formatTime(pos)} / ${formatTime(dur)}`);
+
+    screen.render();
+  } catch {}
 }
 
-// --- Запуск ---
-console.log("🎧 Yandex Music CLI запущен");
-mainMenu();
+// --- search submit ---
+input.on("submit", async (value) => {
+  input.setValue("");
+  input.hide();
+
+  const tracks = await searchTracks(value);
+  currentResults = tracks;
+
+  const items = tracks.map(
+    t => `${t.title} — ${t.artists.map(a => a.name).join(", ")}`
+  );
+
+  searchTrack.setItems(items.length ? items : ["❌ empty"]);
+
+  searchTrack.show();
+  searchTrack.focus();
+  searchTrack.select(0);
+
+  screen.render();
+});
+
+// --- select track ---
+searchTrack.on("select", async (_, index) => {
+  const track = currentResults[index];
+  if (!track) return;
+
+  await playTrack(track);
+
+  searchTrack.hide();
+  control.focus();
+});
+
+// escape
+screen.key(["escape"], () => {
+  input.hide();
+  searchTrack.hide();
+  control.focus();
+  screen.render();
+});
+
+// exit
+screen.key(["q", "C-c"], () => process.exit(0));
+
+control.focus();
+screen.render();
