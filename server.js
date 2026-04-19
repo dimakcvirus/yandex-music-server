@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "fs";
 import blessed from "blessed";
 import dotenv from "dotenv";
 import { createHash } from "crypto";
@@ -15,12 +16,14 @@ const MPV = require("node-mpv");
 const mpv = new MPV({
   audio_only: true,
   loop: false,
+  auto_restart: true,
 });
 
 let isMPVStarted = false;
 let progressInterval = null;
 let currentResults = [];
 let currentTrackInfo = null;
+let waveSessionId = null;
 
 // --- API ---
 const BASE = "https://api.music.yandex.net";
@@ -41,8 +44,66 @@ async function ensureMPVStarted() {
   try {
     await mpv.start();
     isMPVStarted = true;
-  } catch (e) {}
+  } catch (e) { }
 }
+
+function logToFile(message) {
+  const time = new Date().toISOString();
+  const line = `[${time}] ${message}\n`;
+
+  fs.appendFile("feedback.log", line, (err) => {
+    if (err) {
+      console.error("File log error:", err);
+    }
+  });
+}
+
+
+let waveTimer = null;
+
+function startVisualizer() {
+  const width = 20; // ширина визуализатора в символах
+  let phase = 0;
+
+  if (waveTimer) clearInterval(waveTimer);
+
+  waveTimer = setInterval(() => {
+    const bars = [];
+    for (let i = 0; i < width; i++) {
+      // Синусоидальные волны с разными частотами — имитируют бас, средние, высокие
+      const low = Math.sin(phase + i * 0.3) * 0.5;
+      const mid = Math.sin(phase * 1.5 + i * 0.5) * 0.3;
+      const high = Math.sin(phase * 2.0 + i * 1.1) * 0.2;
+
+      const sum = low + mid + high;
+      const height = Math.floor((sum + 1) * 3); // от 0 до 6 уровней
+
+      // Выбираем символ в зависимости от высоты
+      bars.push(
+        height === 0 ? " " :
+        height === 1 ? "▁" :
+        height === 2 ? "▂" :
+        height === 3 ? "▃" :
+        height === 4 ? "▄" :
+        height === 5 ? "▅" :
+        height === 6 ? "▆" : "▇"
+      );
+    }
+
+    visualizer.setContent(bars.join(" "));
+    phase += 0.15; // скорость движения волны
+
+    screen.render();
+  }, 120);
+}
+
+function stopVisualizer() {
+  if (waveTimer) clearInterval(waveTimer);
+  visualizer.setContent("");
+  screen.render();
+}
+
+
 
 // --- play track ---
 async function playTrack(track) {
@@ -50,9 +111,7 @@ async function playTrack(track) {
 
   currentTrackInfo = track;
 
-  if (progressInterval) clearInterval(progressInterval);
 
-  progressInterval = setInterval(updateProgress, 500);
 
   try {
     const downloadRes = await axios.get(
@@ -86,14 +145,64 @@ async function playTrack(track) {
     await ensureMPVStarted();
     await mpv.stop();
     await mpv.load(url);
+    progress.setProgress(0);
+    timeBox.setContent("00:00 / 00:00");
+    screen.render();
 
-    log.add(`▶️ ${track.title}`);
+    // 🔥 ждём пока mpv реально загрузит трек
+    await waitForDuration();
+
+    // 🔥 перезапускаем прогресс
+    if (progressInterval) clearInterval(progressInterval);
+
+    progressInterval = setInterval(updateProgress, 500);
+
+const artistNames = track.artists.map(a => a.name).join(", ");
+log.add(`▶️ ${artistNames} — ${track.title}`);
+
+   
+    startVisualizer();
     screen.render();
   } catch (e) {
-    log.add(`❌ play error: ${e.message}`);
+    managementHistory.add(`❌ play error: ${e.message}`);
   }
 }
 
+
+
+async function sendWaveFeedback(type, trackId = null) {
+  const body = {
+    type,
+    timestamp: new Date().toISOString(), // ✅ ВАЖНО
+  };
+
+  if (trackId) body.trackId = String(trackId);
+
+  if (type === "trackFinished") {
+    const pos = await mpv.getProperty("time-pos").catch(() => 180);
+    body.totalPlayedSeconds = Math.floor(pos || 180);
+  }
+
+  try {
+    await axios.post(
+      `${BASE}/rotor/station/user:onyourwave/feedback`,
+      body,
+      {
+        headers: { Authorization: `OAuth ${TOKEN}` }
+      }
+    );
+  } catch (e) {
+    const errorData = e.response?.data || e.message;
+    const errorText = JSON.stringify(errorData, null, 2);
+
+    managementHistory.add("❌ feedback error");
+    managementHistory.add(errorText);
+
+    logToFile("FEEDBACK ERROR:");
+    logToFile(errorText);
+    logToFile("----------------------");
+  }
+}
 // --- search ---
 async function searchTracks(query) {
   const res = await axios.get(`${BASE}/search`, {
@@ -102,6 +211,41 @@ async function searchTracks(query) {
   });
 
   return res.data.result.tracks?.results || [];
+}
+async function startMyWave() {
+  managementHistory.add("🎧 wave started");
+
+  await sendWaveFeedback("radioStarted");
+
+  loadNextWaveTrack();
+}
+async function loadNextWaveTrack() {
+  try {
+    const res = await axios.get(
+      `${BASE}/rotor/station/user:onyourwave/tracks`,
+      {
+        headers: { Authorization: `OAuth ${TOKEN}` }
+      }
+    );
+
+    const track = res.data?.result?.sequence?.[0]?.track;
+
+    if (!track) {
+      managementHistory.add("❌ wave: empty");
+      return;
+    }
+
+    await playTrack(track);
+
+    // 👉 важно: сообщаем что трек проигран
+    setTimeout(async () => {
+      await sendWaveFeedback("trackFinished", track.id);
+      loadNextWaveTrack();
+    }, (track.duration || 180) * 1000);
+
+  } catch (e) {
+    managementHistory.add("❌ wave error: " + e.message);
+  }
 }
 
 // --- UI ---
@@ -116,7 +260,7 @@ const controlWrapper = blessed.box({
   top: 0,
   left: 0,
   width: "50%",
-  height: "100%",
+  height: "50%",
   border: "line",
   label: "Player",
 });
@@ -125,30 +269,35 @@ const controlWrapper = blessed.box({
 const control = blessed.listbar({
   parent: controlWrapper,
   top: 0,
-  width: "100%",
-  height: 3,
+  width: "95%",
+  height: "20%",
+  left: "center",
   commands: {
-    Поиск: {
+    "Моя волна": {
+      callback: () => startMyWave()
+
+    },
+    "Поиск": {
       callback: () => {
         input.show();
         input.focus();
       },
     },
-    Пауза: {
+    "Пауза": {
       callback: async () => {
         await mpv.pause();
-        log.add("⏸️ pause");
+        managementHistory.add("⏸️ pause");
         screen.render();
       },
     },
-    Старт: {
+    "Старт": {
       callback: async () => {
         await mpv.resume();
-        log.add("▶️ resume");
+        managementHistory.add("▶️ resume");
         screen.render();
       },
     },
-    Стоп: {
+    "Стоп": {
       callback: async () => {
         await mpv.stop();
 
@@ -156,8 +305,8 @@ const control = blessed.listbar({
           clearInterval(progressInterval);
           progressInterval = null;
         }
-
-        log.add("🛑 stop");
+        stopVisualizer();
+        managementHistory.add("🛑 stop");
         screen.render();
       },
     },
@@ -171,18 +320,28 @@ const control = blessed.listbar({
 // log
 const log = blessed.log({
   parent: screen,
-  top: 3,
+  top: 0,
   left: "50%",
   width: "50%",
-  height: "50%",
+  height: "25%",
   border: "line",
-  label: "Logs",
+  label: "История треков",
 });
+const managementHistory = blessed.log({
+  parent: screen,
+  top: 10,
+  left: "50%",
+  width: "50%",
+  height: "25%",
+  border: "line",
+  label: "История команд",
+})
 
 // input
 const input = blessed.textbox({
   parent: screen,
-  top: 20,
+  label: "Поиск трека",
+  top: 18,
   left: "50%",
   width: "50%",
   height: 3,
@@ -202,43 +361,82 @@ const searchTrack = blessed.list({
   mouse: true,
   border: "line",
   hidden: true,
+  style: { selected: { bg: "blue" } },
 });
 
-// progress
-const progress = blessed.progressbar({
+const wrapperTimeProgress = blessed.box({
   parent: controlWrapper,
-  bottom: 3,
-  height: 3,
-  width: "100%",
+  top: 4,
+  left: "center",
+  width: "95%",
+  height: 6,
   border: "line",
-  label: "Progress",
-  filled: 0,
 });
+
 
 // time
 const timeBox = blessed.box({
-  parent: controlWrapper,
-  bottom: 0,
+  parent: wrapperTimeProgress,
+  top: 0,
   height: 3,
-  width: "100%",
-  border: "line",
-  label: "Time",
+  width: "100%-2",
+  left: "center",
   content: "00:00 / 00:00",
 });
-
+// progress
+const progress = blessed.progressbar({
+  parent: wrapperTimeProgress,
+  top: 3,
+  height: 1,
+  width: "100%-2",
+  left: "center",
+  style: {
+    bar: { bg: "white" },
+  },
+});
+const visualizer = blessed.box({
+  parent: controlWrapper,
+  top: 12,           // чуть ниже прогресса
+  left: "center",
+  width: "90%",      // ✅ Шире — почти вся ширина
+  height: '20%',         // ✅ Фиксированная высота — больше места для анимации
+  content: "",       // ✅ Используй content, а не label
+  align: "center",   // центрируем текст
+  style: {
+    border: { fg: "green" },
+    fg: "green"
+  }
+});
 // --- progress update ---
 async function updateProgress() {
   try {
     const pos = await mpv.getProperty("time-pos");
     const dur = await mpv.getProperty("duration");
 
-    if (!dur) return;
+    if (!dur || pos == null) return;
 
-    progress.setProgress((pos / dur) * 100);
-    timeBox.setContent(`${formatTime(pos)} / ${formatTime(dur)}`);
+    const safePos = Math.min(pos, dur);
+    const percent = (safePos / dur) * 100;
+
+    progress.setProgress(Math.floor(percent));
+
+    timeBox.setContent(
+      `${formatTime(safePos)} / ${formatTime(dur)}`
+    );
 
     screen.render();
-  } catch {}
+  } catch { }
+}
+
+async function waitForDuration() {
+  for (let i = 0; i < 15; i++) {
+    try {
+      const dur = await mpv.getProperty("duration");
+      if (dur && dur > 0) return true;
+    } catch { }
+    await new Promise(r => setTimeout(r, 200));
+  }
+  return false;
 }
 
 // --- search submit ---

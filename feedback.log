@@ -1,0 +1,12 @@
+[2026-04-15T18:17:14.379Z] ----------------------
+[2026-04-15T18:17:14.371Z] FEEDBACK ERROR:
+[2026-04-15T18:17:14.379Z] {
+  "invocationInfo": {
+    "req-id": "1776277034414454-15239775432930190009",
+    "hostname": "music-web-default-production-music-92.sas.yp-c.yandex.net"
+  },
+  "error": {
+    "name": "validate",
+    "message": "Parameters requirements are not met. Errors: []; ErrorMessages: [Some parts were not parsed and have not default values. They are defined there: ['field 'public final org.joda.time.Instant ru.yandex.music.rotor.model.session.SessionEvent.timestamp'']]"
+  }
+}
